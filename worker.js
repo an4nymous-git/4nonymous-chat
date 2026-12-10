@@ -7,7 +7,10 @@ export default {
 
     // مسیر WebSocket برای هر روم
     if (url.pathname.startsWith("/ws/")) {
-      const roomName = url.pathname.split("/")[2];
+      const roomName = decodeURIComponent(url.pathname.slice(4)).trim().slice(0, 30);
+      if (!roomName) {
+        return new Response("Room name is required", { status: 400 });
+      }
       // دریافت یا ساخت Durable Object برای روم مشخص
       const id = env.CHAT_ROOM.idFromName(roomName);
       const stub = env.CHAT_ROOM.get(id);
@@ -15,7 +18,8 @@ export default {
     }
 
     // صفحه اصلی (رابط کاربری)
-    return new Response(getHTML(), {
+    const initialRoom = (url.searchParams.get("room") || "").trim().slice(0, 30);
+    return new Response(getHTML(initialRoom), {
       headers: { "Content-Type": "text/html; charset=utf-8" },
     });
   },
@@ -29,6 +33,9 @@ export class ChatRoom extends DurableObject {
     super(ctx, env);
     // بازیابی نشست‌ها پس از بیدار شدن از Hibernation
     this.sessions = new Map();
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, username TEXT NOT NULL, text TEXT NOT NULL, time INTEGER NOT NULL)"
+    );
   }
 
   async fetch(request) {
@@ -45,11 +52,46 @@ export class ChatRoom extends DurableObject {
 
     // تولید شناسه یکتا برای این اتصال
     const sessionId = crypto.randomUUID();
-    server.serializeAttachment({ sessionId }); // ذخیره متادیتا برای بعد از Hibernation
+    server.serializeAttachment({ sessionId, username: "ناشناس" }); // ذخیره متادیتا برای بعد از Hibernation
 
     this.sessions.set(server, { sessionId, username: "ناشناس" });
 
-    return new Response(null, { status: 101, webSocket: client });
+    const response = new Response(null, { status: 101, webSocket: client });
+    queueMicrotask(() => this.sendHistory(server));
+    return response;
+  }
+
+  getSession(ws) {
+    let session = this.sessions.get(ws);
+    if (!session) {
+      const attachment = ws.deserializeAttachment();
+      if (!attachment) return null;
+      session = {
+        sessionId: attachment.sessionId,
+        username: attachment.username || "ناشناس",
+      };
+      this.sessions.set(ws, session);
+    }
+    return session;
+  }
+
+  sendHistory(ws) {
+    try {
+      const rows = this.ctx.storage.sql
+        .exec("SELECT username, text, time FROM messages ORDER BY time DESC LIMIT 50")
+        .toArray()
+        .reverse();
+      for (const row of rows) {
+        ws.send(JSON.stringify({
+          type: "chat",
+          username: row.username,
+          text: row.text,
+          time: row.time,
+        }));
+      }
+    } catch {
+      // Persistence may be unavailable in an old deployment until migration completes.
+    }
   }
 
   // هندل کردن پیام‌های دریافتی
@@ -61,13 +103,17 @@ export class ChatRoom extends DurableObject {
       return; // پیام نامعتبر
     }
 
-    const session = this.sessions.get(ws);
+    const session = this.getSession(ws);
     if (!session) return;
 
     // تنظیم نام کاربری
     if (data.type === "set-name") {
       const name = (data.name || "").trim().slice(0, 20) || "ناشناس";
       session.username = name;
+      ws.serializeAttachment({
+        sessionId: session.sessionId,
+        username: name,
+      });
       this.broadcastSystem(`${name} وارد روم شد`, ws);
       this.updateUserList();
       return;
@@ -78,12 +124,24 @@ export class ChatRoom extends DurableObject {
       const text = data.text.trim().slice(0, 500);
       if (!text) return;
 
+      const time = Date.now();
       const payload = JSON.stringify({
         type: "chat",
         username: session.username,
         text: text,
-        time: Date.now(),
+        time: time,
       });
+
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO messages (id, username, text, time) VALUES (?, ?, ?, ?)",
+        crypto.randomUUID(),
+        session.username,
+        text,
+        time
+      );
+      this.ctx.storage.sql.exec(
+        "DELETE FROM messages WHERE time NOT IN (SELECT time FROM messages ORDER BY time DESC LIMIT 100)"
+      );
 
       // ارسال به همه کلاینت‌های متصل
       for (const [clientWs] of this.sessions) {
@@ -98,12 +156,16 @@ export class ChatRoom extends DurableObject {
 
   // هنگام بسته شدن اتصال
   async webSocketClose(ws) {
-    const session = this.sessions.get(ws);
+    const session = this.getSession(ws);
     if (session) {
       this.broadcastSystem(`${session.username} روم را ترک کرد`, ws);
       this.sessions.delete(ws);
       this.updateUserList();
     }
+  }
+
+  async webSocketError(ws) {
+    await this.webSocketClose(ws);
   }
 
   // ارسال پیام سیستمی به همه به جز فرستنده (اختیاری)
@@ -136,7 +198,7 @@ export class ChatRoom extends DurableObject {
 // ==========================================
 // رابط کاربری (HTML/CSS/JS)
 // ==========================================
-function getHTML() {
+function getHTML(initialRoom = "") {
   return `<!DOCTYPE html>
 <html lang="fa" dir="rtl">
 <head>
@@ -331,7 +393,7 @@ function getHTML() {
       <h2 style="font-size:1.2rem; color:#f1f5f9;">به چت خوش آمدید</h2>
       <p style="color:#94a3b8; font-size:0.85rem;">یک نام و نام روم انتخاب کنید</p>
       <input type="text" id="username-input" placeholder="نام شما (مثلاً علی)" maxlength="20" value="">
-      <input type="text" id="room-input" placeholder="نام روم (مثلاً دوستان)" maxlength="30" value="">
+      <input type="text" id="room-input" placeholder="نام روم (مثلاً دوستان)" maxlength="30" value="${initialRoom.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c])}">
       <button class="btn" id="join-btn">ورود به روم</button>
       <button class="btn btn-outline" id="random-btn">روم تصادفی</button>
     </div>
@@ -449,6 +511,9 @@ function getHTML() {
         alert("لطفاً نام روم را وارد کنید");
         return;
       }
+      const shareUrl = new URL(location.href);
+      shareUrl.searchParams.set("room", room);
+      history.replaceState({}, "", shareUrl);
       connect(room, username);
     };
 
