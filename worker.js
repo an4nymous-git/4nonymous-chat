@@ -78,12 +78,13 @@ export class ChatRoom extends DurableObject {
   sendHistory(ws) {
     try {
       const rows = this.ctx.storage.sql
-        .exec("SELECT username, text, time FROM messages ORDER BY time DESC LIMIT 50")
+        .exec("SELECT id, username, text, time FROM messages ORDER BY time DESC LIMIT 50")
         .toArray()
         .reverse();
       for (const row of rows) {
         ws.send(JSON.stringify({
           type: "chat",
+          id: row.id,
           username: row.username,
           text: row.text,
           time: row.time,
@@ -125,8 +126,10 @@ export class ChatRoom extends DurableObject {
       if (!text) return;
 
       const time = Date.now();
+      const id = crypto.randomUUID();
       const payload = JSON.stringify({
         type: "chat",
+        id: id,
         username: session.username,
         text: text,
         time: time,
@@ -134,7 +137,7 @@ export class ChatRoom extends DurableObject {
 
       this.ctx.storage.sql.exec(
         "INSERT OR REPLACE INTO messages (id, username, text, time) VALUES (?, ?, ?, ?)",
-        crypto.randomUUID(),
+        id,
         session.username,
         text,
         time
@@ -144,7 +147,7 @@ export class ChatRoom extends DurableObject {
       );
 
       // ارسال به همه کلاینت‌های متصل
-      for (const [clientWs] of this.sessions) {
+      for (const clientWs of this.ctx.getWebSockets()) {
         try {
           clientWs.send(payload);
         } catch {
@@ -175,7 +178,7 @@ export class ChatRoom extends DurableObject {
       text: text,
       time: Date.now(),
     });
-    for (const [ws] of this.sessions) {
+    for (const ws of this.ctx.getWebSockets()) {
       if (ws !== exceptWs) {
         try { ws.send(payload); } catch {}
       }
@@ -184,12 +187,16 @@ export class ChatRoom extends DurableObject {
 
   // به‌روزرسانی لیست کاربران آنلاین
   updateUserList() {
-    const users = Array.from(this.sessions.values()).map(s => s.username);
+    const sockets = this.ctx.getWebSockets();
+    const users = sockets
+      .map(ws => this.getSession(ws))
+      .filter(Boolean)
+      .map(session => session.username);
     const payload = JSON.stringify({
       type: "user-list",
       users: users,
     });
-    for (const [ws] of this.sessions) {
+    for (const ws of sockets) {
       try { ws.send(payload); } catch {}
     }
   }
@@ -412,7 +419,9 @@ function getHTML(initialRoom = "") {
     let ws = null;
     let currentUsername = "";
     let currentRoom = "";
-    let myWs = null;
+    let reconnectTimer = null;
+    let reconnectAttempt = 0;
+    const seenMessageIds = new Set();
 
     const setupPanel = document.getElementById("setup-panel");
     const chatArea = document.getElementById("chat-area");
@@ -456,27 +465,38 @@ function getHTML(initialRoom = "") {
     }
 
     function connect(room, username) {
+      clearTimeout(reconnectTimer);
       if (ws) ws.close();
 
+      currentUsername = username;
+      currentRoom = room;
       const protocol = location.protocol === "https:" ? "wss:" : "ws:";
       const wsUrl = protocol + "//" + location.host + "/ws/" + encodeURIComponent(room);
       
-      ws = new WebSocket(wsUrl);
-      myWs = ws;
+      const socket = new WebSocket(wsUrl);
+      ws = socket;
 
-      ws.onopen = () => {
+      socket.onopen = () => {
+        if (ws !== socket) return;
+        reconnectAttempt = 0;
         // ارسال نام کاربری
-        ws.send(JSON.stringify({ type: "set-name", name: username }));
-        currentUsername = username;
-        currentRoom = room;
+        socket.send(JSON.stringify({ type: "set-name", name: username }));
         showChat();
         addSystemMessage("به روم متصل شدید");
       };
 
-      ws.onmessage = (event) => {
+      socket.onmessage = (event) => {
+        if (ws !== socket) return;
         try {
           const data = JSON.parse(event.data);
           if (data.type === "chat") {
+            if (data.id && seenMessageIds.has(data.id)) return;
+            if (data.id) {
+              seenMessageIds.add(data.id);
+              if (seenMessageIds.size > 100) {
+                seenMessageIds.delete(seenMessageIds.values().next().value);
+              }
+            }
             const isSelf = data.username === currentUsername;
             addMessage(data.text, isSelf ? "self" : "other", data.username);
           } else if (data.type === "system") {
@@ -487,13 +507,15 @@ function getHTML(initialRoom = "") {
         } catch (e) {}
       };
 
-      ws.onclose = () => {
+      socket.onclose = () => {
+        if (ws !== socket) return;
         addSystemMessage("اتصال قطع شد");
+        const delay = Math.min(1000 * (2 ** reconnectAttempt), 30000);
+        reconnectAttempt += 1;
+        reconnectTimer = setTimeout(() => connect(room, username), delay);
       };
 
-      ws.onerror = () => {
-        addSystemMessage("خطا در اتصال");
-      };
+      socket.onerror = () => socket.close();
     }
 
     function sendMessage() {
